@@ -27,7 +27,13 @@ export function BottomSheetModal({
   visible,
 }: Props) {
   const content = scrollable ? (
-    <ScrollView showsVerticalScrollIndicator={false}>{children}</ScrollView>
+    <ScrollView
+      showsVerticalScrollIndicator={false}
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode="interactive"
+    >
+      {children}
+    </ScrollView>
   ) : (
     children
   );

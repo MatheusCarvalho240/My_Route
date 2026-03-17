@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { StyleSheet, TextInput } from 'react-native';
+import React, { useEffect, useRef, useState } from 'react';
+import { Keyboard, StyleSheet, TextInput } from 'react-native';
 
 import { DeliveryFormData } from '../../models/delivery';
 import { theme } from '../../styles/theme';
@@ -13,6 +13,8 @@ type Props = {
   initialValues: DeliveryFormData;
   loadingCep: boolean;
   loadingAdd: boolean;
+  title?: string;
+  subtitle?: string;
   sanitizeCep: (value: string) => string;
   onClose: () => void;
   onLookupCep: (cep: string) => Promise<LookupResult>;
@@ -27,13 +29,18 @@ export function DeliveryFormModal({
   onLookupCep,
   onSubmit,
   sanitizeCep,
+  subtitle = 'Preencha os dados e deixe o CEP completar o restante',
+  title = 'Nova entrega',
   visible,
 }: Props) {
   const [form, setForm] = useState(initialValues);
+  const lastLookedUpCep = useRef('');
+  const numberInputRef = useRef<TextInput | null>(null);
 
   useEffect(() => {
     if (visible) {
       setForm(initialValues);
+      lastLookedUpCep.current = '';
     }
   }, [initialValues, visible]);
 
@@ -44,10 +51,20 @@ export function DeliveryFormModal({
     setForm((current) => ({ ...current, [field]: value }));
   }
 
-  async function handleLookupCep() {
-    const result = await onLookupCep(form.cep);
+  async function handleLookupCep(cepValue = form.cep) {
+    const sanitizedCep = sanitizeCep(cepValue);
+
+    if (sanitizedCep.length !== 8 || lastLookedUpCep.current === sanitizedCep) {
+      return;
+    }
+
+    Keyboard.dismiss();
+    lastLookedUpCep.current = sanitizedCep;
+
+    const result = await onLookupCep(sanitizedCep);
 
     if (!result) {
+      lastLookedUpCep.current = '';
       return;
     }
 
@@ -59,6 +76,10 @@ export function DeliveryFormModal({
       city: result.city ?? current.city,
       stateUf: result.stateUf ?? current.stateUf,
     }));
+
+    requestAnimationFrame(() => {
+      numberInputRef.current?.focus();
+    });
   }
 
   async function handleSubmit() {
@@ -74,24 +95,37 @@ export function DeliveryFormModal({
     <BottomSheetModal
       visible={visible}
       onClose={onClose}
-      title="Nova entrega"
-      subtitle="Preencha os dados e deixe o CEP completar o restante"
+      title={title}
+      subtitle={subtitle}
     >
       <TextInput
         placeholder="CEP"
         style={styles.input}
         keyboardType="numeric"
         value={form.cep}
-        onChangeText={(value) => updateField('cep', sanitizeCep(value))}
+        maxLength={8}
+        returnKeyType="done"
+        onChangeText={(value) => {
+          const sanitizedCep = sanitizeCep(value);
+          updateField('cep', sanitizedCep);
+
+          if (sanitizedCep.length === 8) {
+            void handleLookupCep(sanitizedCep);
+          }
+        }}
         onBlur={() => {
           if (form.cep.length === 8) {
-            handleLookupCep();
+            void handleLookupCep(form.cep);
           }
+        }}
+        onSubmitEditing={() => {
+          void handleLookupCep(form.cep);
         }}
       />
 
       <TextInput
         placeholder="Numero da residencia"
+        ref={numberInputRef}
         style={styles.input}
         keyboardType="numeric"
         value={form.number}

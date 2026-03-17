@@ -2,12 +2,15 @@ import { useEffect, useMemo, useState } from 'react';
 import { Alert } from 'react-native';
 
 import {
+  CancellationReason,
   Coordinates,
   Delivery,
   DeliveryFormData,
   EMPTY_DELIVERY_FORM,
   STATUS_ACTIVE,
+  STATUS_CANCELED,
   STATUS_DONE,
+  toDeliveryFormData,
 } from '../models/delivery';
 import {
   buildFullAddress,
@@ -17,16 +20,31 @@ import {
 } from '../services/addressService';
 import { requestCurrentLocation } from '../services/locationService';
 import {
+  fetchGoogleRoute,
+  hasGoogleRoutesApiKey,
+} from '../services/routesService';
+import {
   buildRoutePolyline,
+  buildLocalRouteNavigation,
+  calculateRouteMetrics,
+  calculateDeliveryAnalytics,
+  haversineDistance,
   markFirstAsActive,
   optimizeRoute,
 } from '../utils/deliveryRoute';
 
-export function useDeliveryPlanner() {
+export function useDeliveryPlanner(baseOrigin: Coordinates | null = null) {
   const [deliveries, setDeliveries] = useState<Delivery[]>([]);
   const [currentLocation, setCurrentLocation] = useState<Coordinates | null>(null);
   const [loadingCep, setLoadingCep] = useState(false);
   const [loadingAdd, setLoadingAdd] = useState(false);
+  const [isLoadingNavigation, setIsLoadingNavigation] = useState(false);
+  const [navigationError, setNavigationError] = useState<string | null>(null);
+  const [navigationOverride, setNavigationOverride] = useState<Coordinates[] | null>(null);
+  const [liveNavigation, setLiveNavigation] = useState(
+    buildLocalRouteNavigation([], null)
+  );
+  const effectiveOrigin = currentLocation ?? baseOrigin;
 
   useEffect(() => {
     async function loadLocation() {
@@ -72,6 +90,14 @@ export function useDeliveryPlanner() {
   }
 
   async function addDelivery(form: DeliveryFormData) {
+    return saveDelivery(form);
+  }
+
+  async function updateDelivery(deliveryId: string, form: DeliveryFormData) {
+    return saveDelivery(form, deliveryId);
+  }
+
+  async function saveDelivery(form: DeliveryFormData, deliveryId?: string) {
     if (!form.cep || !form.number || !form.street || !form.city || !form.stateUf) {
       Alert.alert(
         'Campos obrigatorios',
@@ -86,26 +112,53 @@ export function useDeliveryPlanner() {
       const fullAddress = buildFullAddress(form);
       const coordinates = await geocodeAddress(fullAddress);
 
-      const newDelivery: Delivery = {
-        id: `${Date.now()}`,
-        cep: sanitizeCep(form.cep),
-        number: form.number,
-        street: form.street,
-        neighborhood: form.neighborhood,
-        city: form.city,
-        state: form.stateUf,
-        fullAddress,
-        latitude: coordinates?.latitude ?? null,
-        longitude: coordinates?.longitude ?? null,
-        status: deliveries.length === 0 ? STATUS_ACTIVE : 'pending',
-      };
+      if (deliveryId) {
+        const updated = deliveries.map((delivery) =>
+          delivery.id === deliveryId
+            ? {
+                ...delivery,
+                cep: sanitizeCep(form.cep),
+                number: form.number,
+                street: form.street,
+                neighborhood: form.neighborhood,
+                city: form.city,
+                state: form.stateUf,
+                fullAddress,
+                latitude: coordinates?.latitude ?? null,
+                longitude: coordinates?.longitude ?? null,
+              }
+            : delivery
+        );
 
-      const optimized = optimizeRoute([...deliveries, newDelivery], currentLocation);
-      setDeliveries(markFirstAsActive(optimized));
+        setDeliveries(markFirstAsActive(updated));
+      } else {
+        const newDelivery: Delivery = {
+          id: `${Date.now()}`,
+          cep: sanitizeCep(form.cep),
+          number: form.number,
+          street: form.street,
+          neighborhood: form.neighborhood,
+          city: form.city,
+          state: form.stateUf,
+          fullAddress,
+          latitude: coordinates?.latitude ?? null,
+          longitude: coordinates?.longitude ?? null,
+          status: deliveries.length === 0 ? STATUS_ACTIVE : 'pending',
+        };
+
+        const optimized = optimizeRoute([...deliveries, newDelivery], effectiveOrigin);
+        setDeliveries(markFirstAsActive(optimized));
+      }
+
       return true;
     } catch (error) {
       console.error(error);
-      Alert.alert('Erro', 'Nao foi possivel adicionar a entrega.');
+      Alert.alert(
+        'Erro',
+        deliveryId
+          ? 'Nao foi possivel atualizar a entrega.'
+          : 'Nao foi possivel adicionar a entrega.'
+      );
       return false;
     } finally {
       setLoadingAdd(false);
@@ -113,16 +166,28 @@ export function useDeliveryPlanner() {
   }
 
   function recalculateRouteFromCurrentPosition() {
-    const openItems = deliveries.filter((delivery) => delivery.status !== STATUS_DONE);
-    const doneItems = deliveries.filter((delivery) => delivery.status === STATUS_DONE);
-    const optimizedOpen = optimizeRoute(openItems, currentLocation);
+    const openItems = deliveries.filter(
+      (delivery) =>
+        delivery.status !== STATUS_DONE && delivery.status !== STATUS_CANCELED
+    );
+    const closedItems = deliveries.filter(
+      (delivery) =>
+        delivery.status === STATUS_DONE || delivery.status === STATUS_CANCELED
+    );
+    const optimizedOpen = optimizeRoute(openItems, effectiveOrigin);
 
-    setDeliveries(markFirstAsActive([...doneItems, ...optimizedOpen]));
+    setDeliveries(markFirstAsActive([...closedItems, ...optimizedOpen]));
   }
 
   function moveDelivery(deliveryId: string, direction: 'up' | 'down') {
-    const doneItems = deliveries.filter((delivery) => delivery.status === STATUS_DONE);
-    const openItems = deliveries.filter((delivery) => delivery.status !== STATUS_DONE);
+    const closedItems = deliveries.filter(
+      (delivery) =>
+        delivery.status === STATUS_DONE || delivery.status === STATUS_CANCELED
+    );
+    const openItems = deliveries.filter(
+      (delivery) =>
+        delivery.status !== STATUS_DONE && delivery.status !== STATUS_CANCELED
+    );
     const currentIndex = openItems.findIndex((delivery) => delivery.id === deliveryId);
 
     if (currentIndex < 0) {
@@ -141,12 +206,21 @@ export function useDeliveryPlanner() {
       reordered[currentIndex],
     ];
 
-    setDeliveries(markFirstAsActive([...doneItems, ...reordered]));
+    setDeliveries(markFirstAsActive([...closedItems, ...reordered]));
   }
 
   function markArrival(deliveryId: string) {
+    const currentActive = deliveries.find((delivery) => delivery.id === deliveryId);
+    const traveledDistanceKm = calculateTravelDistance(currentActive);
     const updated = deliveries.map((delivery) =>
-      delivery.id === deliveryId ? { ...delivery, status: STATUS_DONE } : delivery
+      delivery.id === deliveryId
+        ? {
+            ...delivery,
+            status: STATUS_DONE,
+            completedAt: new Date().toISOString(),
+            traveledDistanceKm,
+          }
+        : delivery
     );
     const arrivedDelivery = updated.find((delivery) => delivery.id === deliveryId);
     const nextOrigin =
@@ -155,13 +229,52 @@ export function useDeliveryPlanner() {
             latitude: arrivedDelivery.latitude,
             longitude: arrivedDelivery.longitude,
           }
-        : currentLocation;
+        : effectiveOrigin;
 
-    const doneItems = updated.filter((delivery) => delivery.status === STATUS_DONE);
-    const openItems = updated.filter((delivery) => delivery.status !== STATUS_DONE);
+    const closedItems = updated.filter(
+      (delivery) =>
+        delivery.status === STATUS_DONE || delivery.status === STATUS_CANCELED
+    );
+    const openItems = updated.filter(
+      (delivery) =>
+        delivery.status !== STATUS_DONE && delivery.status !== STATUS_CANCELED
+    );
     const optimizedOpen = optimizeRoute(openItems, nextOrigin);
 
-    setDeliveries(markFirstAsActive([...doneItems, ...optimizedOpen]));
+    setDeliveries(markFirstAsActive([...closedItems, ...optimizedOpen]));
+  }
+
+  function cancelDelivery(deliveryId: string, reason: CancellationReason) {
+    const targetDelivery = deliveries.find((delivery) => delivery.id === deliveryId);
+    const traveledDistanceKm = calculateTravelDistance(targetDelivery);
+    const updated = deliveries.map((delivery) =>
+      delivery.id === deliveryId
+        ? {
+            ...delivery,
+            status: STATUS_CANCELED,
+            canceledReason: reason,
+            canceledAt: new Date().toISOString(),
+            traveledDistanceKm,
+          }
+        : delivery
+    );
+    const nextOrigin =
+      targetDelivery?.latitude != null && targetDelivery.longitude != null
+        ? {
+            latitude: targetDelivery.latitude,
+            longitude: targetDelivery.longitude,
+          }
+        : effectiveOrigin;
+    const closedItems = updated.filter(
+      (delivery) =>
+        delivery.status === STATUS_DONE || delivery.status === STATUS_CANCELED
+    );
+    const openItems = updated.filter(
+      (delivery) =>
+        delivery.status !== STATUS_DONE && delivery.status !== STATUS_CANCELED
+    );
+
+    setDeliveries(markFirstAsActive([...closedItems, ...optimizeRoute(openItems, nextOrigin)]));
   }
 
   function deleteDelivery(deliveryId: string) {
@@ -175,35 +288,132 @@ export function useDeliveryPlanner() {
   );
 
   const routeCoordinates = useMemo(
-    () => buildRoutePolyline(deliveries, currentLocation),
-    [currentLocation, deliveries]
+    () => navigationOverride ?? buildRoutePolyline(deliveries, effectiveOrigin),
+    [deliveries, effectiveOrigin, navigationOverride]
   );
+
+  const routeMetrics = useMemo(
+    () => calculateRouteMetrics(deliveries, effectiveOrigin),
+    [deliveries, effectiveOrigin]
+  );
+
+  useEffect(() => {
+    const fallbackNavigation = buildLocalRouteNavigation(deliveries, effectiveOrigin);
+    const openStops = deliveries
+      .filter(
+        (delivery) =>
+          delivery.status !== STATUS_DONE &&
+          delivery.latitude !== null &&
+          delivery.longitude !== null
+      )
+      .map((delivery) => ({
+        latitude: delivery.latitude!,
+        longitude: delivery.longitude!,
+      }));
+
+    setLiveNavigation(fallbackNavigation);
+    setNavigationOverride(null);
+
+    if (!effectiveOrigin || openStops.length === 0 || !hasGoogleRoutesApiKey()) {
+      setIsLoadingNavigation(false);
+      setNavigationError(null);
+      return;
+    }
+
+    const origin = effectiveOrigin;
+    let cancelled = false;
+
+    async function loadNavigation() {
+      try {
+        setIsLoadingNavigation(true);
+        setNavigationError(null);
+        const googleNavigation = await fetchGoogleRoute(origin, openStops);
+
+        if (!googleNavigation || cancelled) {
+          return;
+        }
+
+        setLiveNavigation(googleNavigation);
+        setNavigationOverride(googleNavigation.coordinates);
+      } catch (error) {
+        if (!cancelled) {
+          console.error('Erro ao buscar rota externa:', error);
+          setNavigationError(
+            'Nao foi possivel carregar navegacao em tempo real. Usando estimativa local.'
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setIsLoadingNavigation(false);
+        }
+      }
+    }
+
+    loadNavigation();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [deliveries, effectiveOrigin]);
 
   const stats = useMemo(
     () => ({
       total: deliveries.length,
       pending: deliveries.filter((delivery) => delivery.status === 'pending').length,
       done: deliveries.filter((delivery) => delivery.status === STATUS_DONE).length,
+      canceled: deliveries.filter((delivery) => delivery.status === STATUS_CANCELED).length,
       active: activeDelivery,
     }),
     [activeDelivery, deliveries]
   );
 
+  const analytics = useMemo(
+    () => calculateDeliveryAnalytics(deliveries, liveNavigation.distanceKm),
+    [deliveries, liveNavigation.distanceKm]
+  );
+
+  function calculateTravelDistance(targetDelivery?: Delivery | null) {
+    if (
+      !targetDelivery ||
+      !effectiveOrigin ||
+      targetDelivery.latitude == null ||
+      targetDelivery.longitude == null
+    ) {
+      return null;
+    }
+
+    return Number(
+      haversineDistance(effectiveOrigin, {
+        latitude: targetDelivery.latitude,
+        longitude: targetDelivery.longitude,
+      }).toFixed(1)
+    );
+  }
+
   return {
     activeDelivery,
     addDelivery,
+    analytics,
+    cancelDelivery,
     currentLocation,
     defaultFormValues: EMPTY_DELIVERY_FORM,
     deleteDelivery,
     deliveries,
+    getDeliveryFormValues: (delivery: Delivery) => toDeliveryFormData(delivery),
+    hasLiveNavigation: hasGoogleRoutesApiKey(),
+    isLoadingNavigation,
     loadingAdd,
     loadingCep,
     lookupCep,
     markArrival,
     moveDelivery,
+    navigationError,
     recalculateRouteFromCurrentPosition,
     routeCoordinates,
+    routeMetrics,
     sanitizeCep,
     stats,
+    updateDelivery,
+    liveNavigation,
   };
 }

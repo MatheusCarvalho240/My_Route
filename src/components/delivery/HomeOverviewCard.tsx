@@ -11,14 +11,18 @@ type Props = {
   pending: number;
   done: number;
   onOpenAddModal: () => void;
-  onOpenActiveModal: () => void;
+  onStartRoute: () => void;
+  canStartRoute: boolean;
+  isRouteStarted: boolean;
 };
 
 export function HomeOverviewCard({
   activeDelivery,
+  canStartRoute,
   done,
-  onOpenActiveModal,
   onOpenAddModal,
+  onStartRoute,
+  isRouteStarted,
   pending,
   total,
 }: Props) {
@@ -53,10 +57,10 @@ export function HomeOverviewCard({
         </View>
         <View style={styles.actionItem}>
           <ActionButton
-            label="Ver ativa"
-            onPress={onOpenActiveModal}
+            label={isRouteStarted ? 'Continuar rota' : 'Iniciar rota'}
+            onPress={onStartRoute}
             variant="success"
-            disabled={!activeDelivery}
+            disabled={!canStartRoute}
           />
         </View>
       </View>
