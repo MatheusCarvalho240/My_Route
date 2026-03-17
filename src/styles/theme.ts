@@ -1,0 +1,30 @@
+export const theme = {
+  colors: {
+    background: '#F3F5F9',
+    surface: '#FFFFFF',
+    surfaceMuted: '#EEF2F7',
+    primary: '#1565C0',
+    secondary: '#455A64',
+    success: '#2E7D32',
+    danger: '#C62828',
+    warningSurface: '#FFF8E1',
+    text: '#14213D',
+    textMuted: '#5C677D',
+    border: '#D7DEE8',
+    active: '#F57C00',
+    pending: '#D84315',
+    done: '#2E7D32',
+    location: '#1565C0',
+  },
+  spacing: {
+    xs: 8,
+    sm: 12,
+    md: 16,
+    lg: 20,
+  },
+  radius: {
+    sm: 10,
+    md: 14,
+    lg: 18,
+  },
+};
